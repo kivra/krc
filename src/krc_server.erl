@@ -30,8 +30,9 @@
 %%%
 %%%
 %%% The application makes a request to the krc_server, which the krc_server
-%%% forwards to one of its connection processes.
-%%% Requests are buffered in the connection processes' message queues.
+%%% forwards to one of its free connection processes. A connection is free
+%%% once it has finished connecting to Riak and is not handling a request.
+%%% While no connection is free, requests wait in the krc_server's queue.
 %%% Each connection talks to a riak_pb_socket process, which talks to the Riak
 %%% server over TCP/IP.
 %%%
@@ -43,8 +44,11 @@
 %%%     maintain knowledge of the state of the Riak cluster locally, and may be
 %%%     changed in a future release).
 %%%   - The connection and riak_pb_socket processes are linked, so if either
-%%%     dies, the other will be killed as well and all requests in the
-%%%     connection's message queue will time out.
+%%%     dies, the other will be killed as well and the request the connection
+%%%     is handling fails (after a disconnect, it is retried on another
+%%%     connection).
+%%%   - If a connection dies while connecting, it holds no request, and the
+%%%     krc_server replaces it after a short delay.
 %%%
 %%% Copyright 2013-2014 Kivra AB
 %%% Copyright 2011-2013 Klarna AB
