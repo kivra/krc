@@ -216,15 +216,13 @@ handle_call(expire_connections_once, _From, #s{pids=Pids} = S) ->
   {reply, ok, S#s{pids=set_expire_once_flag(Pids),expire_once_count=length(list_pids(Pids))}};
 handle_call(Req, From, #s{free=[]} = S) ->
   Queue = queue:in(Req#req{from=From}, S#s.queue),
-  telemetry_pool_event(S#s.free, S#s.busy, Queue, S#s.expire_once_count),
-  {noreply, S#s{queue=Queue}};
+  {noreply, telemetry_pool_event(S#s{queue=Queue})};
 handle_call(Req0, From, #s{free=[Pid|Pids]} = S) ->
   ?hence(queue:is_empty(S#s.queue)),
   Req = Req0#req{from=From},
   Pid ! {handle, Req},
   Busy = [{Pid,Req}|S#s.busy],
-  telemetry_pool_event(Pids, Busy, S#s.queue, S#s.expire_once_count),
-  {noreply, S#s{free=Pids, busy=Busy}}.
+  {noreply, telemetry_pool_event(S#s{free=Pids, busy=Busy})}.
 
 handle_cast(_Msg, S) -> {stop, bad_cast, S}.
 
@@ -243,19 +241,20 @@ handle_info({'EXIT', Pid, Rsn}, #s{connecting=Conn, failures=N} = S)
     false ->
       ?warning("Riak connection setup failed: ~p, reconnecting", [Rsn]),
       _ = erlang:send_after(?RECONNECT_DELAY, self(), reconnect),
-      {noreply, S#s{connecting=maps:remove(Pid, Conn), failures=N+1}}
+      {noreply, telemetry_pool_event(
+                  S#s{connecting=maps:remove(Pid, Conn), failures=N+1})}
   end;
 handle_info(reconnect, S) ->
-  {noreply, S#s{connecting=add_connection(S)}};
+  {noreply, telemetry_pool_event(S#s{connecting=add_connection(S)})};
 handle_info({connected, Pid}, #s{connecting=Conn, pids=Pids} = S) ->
   ?hence(is_map_key(Pid, Conn)),
   {Free, Busy, Queue} = next_task(S#s.free ++ [Pid], S#s.busy, S#s.queue),
-  telemetry_pool_event(Free, Busy, Queue, S#s.expire_once_count),
-  {noreply, S#s{ connecting = maps:remove(Pid, Conn)
-               , pids       = maps:put(Pid, conn_attrs(), Pids)
-               , free       = Free
-               , busy       = Busy
-               , queue      = Queue}};
+  {noreply, telemetry_pool_event(
+              S#s{ connecting = maps:remove(Pid, Conn)
+                 , pids       = maps:put(Pid, conn_attrs(), Pids)
+                 , free       = Free
+                 , busy       = Busy
+                 , queue      = Queue})};
 handle_info({'EXIT', Pid, disconnected}, #s{pids=Pids} = S) ->
   ?hence(lists:member(Pid, list_pids(Pids))),
   case lists:keytake(Pid, 1, S#s.busy) of
@@ -268,11 +267,12 @@ handle_info({'EXIT', Pid, disconnected}, #s{pids=Pids} = S) ->
       %% Retry first, on the next connection that is ready.
       Queue0 = queue:in_r(Req#req{disconnects=N+1}, S#s.queue),
       {Free, Busy, Queue} = next_task(S#s.free, Busy0, Queue0),
-      {noreply, S#s{ pids       = remove_pid(Pids, Pid)
-                   , connecting = add_connection(S)
-                   , free       = Free
-                   , busy       = Busy
-                   , queue      = Queue}};
+      {noreply, telemetry_pool_event(
+                  S#s{ pids       = remove_pid(Pids, Pid)
+                     , connecting = add_connection(S)
+                     , free       = Free
+                     , busy       = Busy
+                     , queue      = Queue})};
     false ->
       %% TODO: Since we don't have a limit on how many times
       %% a worker (without work) can reconnect we rely on
@@ -282,9 +282,10 @@ handle_info({'EXIT', Pid, disconnected}, #s{pids=Pids} = S) ->
       %% can tell us how many disconnects we have had the last X
       %% minutes.
       ?info("Reconnecting disconnected worker: ~p", [Pid]),
-      {noreply, S#s{ pids       = remove_pid(Pids, Pid)
-                   , connecting = add_connection(S)
-                   , free       = S#s.free -- [Pid]}}
+      {noreply, telemetry_pool_event(
+                  S#s{ pids       = remove_pid(Pids, Pid)
+                     , connecting = add_connection(S)
+                     , free       = S#s.free -- [Pid]})}
   end;
 handle_info({'EXIT', Pid, Rsn}, #s{failures=N} = S) when N > ?FAILURES ->
   %% We assume that the system is restarted occasionally anyway (for upgrades
@@ -302,14 +303,13 @@ handle_info({'EXIT', Pid, {shutdown, expired}},
   telemetry_event([connection, expired], #{pid => Pid}),
 
   %% Renew the connection
-  Free = S#s.free -- [Pid],
   NewExpCount = update_expire_once_count(S#s.conn_ttl, ExpCount),
-  telemetry_pool_event(Free, S#s.busy, S#s.queue, NewExpCount),
-  {noreply, S#s{ pids       = remove_pid(Pids, Pid)
-               , connecting = add_connection(S)
-               , free       = Free
-               , expire_once_count = NewExpCount
-               }};
+  {noreply, telemetry_pool_event(
+              S#s{ pids       = remove_pid(Pids, Pid)
+                 , connecting = add_connection(S)
+                 , free       = S#s.free -- [Pid]
+                 , expire_once_count = NewExpCount
+                 })};
 handle_info({'EXIT', Pid, Rsn}, #s{failures=N, pids=Pids} = S) ->
   ?hence(lists:member(Pid, list_pids(Pids))),
   ?error("Krc EXIT ~p: ~p", [Pid, Rsn]),
@@ -325,17 +325,16 @@ handle_info({'EXIT', Pid, Rsn}, #s{failures=N, pids=Pids} = S) ->
       false ->
         S#s.busy
     end,
-  Free = S#s.free -- [Pid],
   %% Count flagged processes as the closed connection could be expired or not.
   ExpCount = to_expire_count(Pids, S#s.expire_once_count),
-  telemetry_pool_event(Free, Busy1, S#s.queue, ExpCount),
-  {noreply, S#s{ pids       = remove_pid(Pids, Pid)
-               , connecting = add_connection(S)
-               , free       = Free
-               , busy       = Busy1
-               , failures   = N+1
-               , expire_once_count = ExpCount
-               }};
+  {noreply, telemetry_pool_event(
+              S#s{ pids       = remove_pid(Pids, Pid)
+                 , connecting = add_connection(S)
+                 , free       = S#s.free -- [Pid]
+                 , busy       = Busy1
+                 , failures   = N+1
+                 , expire_once_count = ExpCount
+                 })};
 
 handle_info({free, Pid}, #s{pids=Pids, conn_ttl=ConnTTL} = S) ->
   ?hence(lists:member(Pid, list_pids(Pids))),
@@ -348,10 +347,9 @@ handle_info({free, Pid}, #s{pids=Pids, conn_ttl=ConnTTL} = S) ->
       {noreply, S#s{busy = Busy0}};
     false ->
       {Free, Busy, Queue} = next_task(S#s.free ++ [Pid], Busy0, S#s.queue),
-      telemetry_pool_event(Free, Busy, Queue, S#s.expire_once_count),
-      {noreply, S#s{ free  = Free
-                   , busy  = Busy
-                   , queue = Queue}}
+      {noreply, telemetry_pool_event(S#s{ free  = Free
+                                        , busy  = Busy
+                                        , queue = Queue})}
   end;
 handle_info(Msg, S) ->
   ?warning("~p", [Msg]),
@@ -605,14 +603,18 @@ dopts() ->
   , {dw,              quorum}        %/
   ].
 
-telemetry_pool_event(Free, Busy, Queue, ExpOnceCount) ->
+telemetry_pool_event(#s{ free=Free, busy=Busy, queue=Queue
+                        , connecting=Connecting, expire_once_count=ExpOnceCount
+                        } = S) ->
   telemetry_event(
     [pool, stats],
     #{ free => length(Free)
      , busy => length(Busy)
      , queue_size => queue:len(Queue)
+     , connecting => map_size(Connecting)
      , to_expire => ExpOnceCount}
-   ).
+   ),
+  S.
 
 telemetry_event(Event, Data) ->
   telemetry:execute(
