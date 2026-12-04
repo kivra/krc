@@ -137,7 +137,7 @@
         , ip         :: inet:ip_address()  %\ Riak
         , port       :: inet:port_number() %/ server
         , pids       :: #{pid() := conn_attr()} %Connections
-        , connecting=#{} :: #{pid() := true} %Connections still setting up
+        , connecting :: #{pid() := true}        %Connections still setting up
         , failures=0 :: non_neg_integer()  %Connection crash counter
         , free       :: [pid()]
         , busy=[]    :: [{pid(), term()}]
