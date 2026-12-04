@@ -21,7 +21,6 @@
 -export([conflict_count/2]).
 -export([process_error_count/0]).
 -export([connection_count/1]).
--export([connection_pool_stats/4]).
 -export([connection_pool_stats/5]).
 -export([retry_count/2]).
 -export([request_count/2]).
@@ -129,21 +128,15 @@ connection_count(State) ->
     prometheus_counter:inc(krc_connection_total, [State], 1).
 
 -spec connection_pool_stats(
-        non_neg_integer(), non_neg_integer(), non_neg_integer(), non_neg_integer()
-       ) -> any().
-connection_pool_stats(Free, Busy, QueueSize, ToExpire) ->
-    prometheus_gauge:set(krc_pool_free_connections, [], Free),
-    prometheus_gauge:set(krc_pool_busy_connections, [], Busy),
-    prometheus_gauge:set(krc_pool_queue_size, [], QueueSize),
-    prometheus_gauge:set(krc_pool_to_expire, [], ToExpire).
-
--spec connection_pool_stats(
         non_neg_integer(), non_neg_integer(), non_neg_integer(),
         non_neg_integer(), non_neg_integer()
        ) -> any().
 connection_pool_stats(Free, Busy, Connecting, QueueSize, ToExpire) ->
+    prometheus_gauge:set(krc_pool_free_connections, [], Free),
+    prometheus_gauge:set(krc_pool_busy_connections, [], Busy),
     prometheus_gauge:set(krc_pool_connecting_connections, [], Connecting),
-    connection_pool_stats(Free, Busy, QueueSize, ToExpire).
+    prometheus_gauge:set(krc_pool_queue_size, [], QueueSize),
+    prometheus_gauge:set(krc_pool_to_expire, [], ToExpire).
 
 -spec request_duration(pos_integer(), atom(), binary(), binary()) -> any().
 request_duration(DurationNative, Result, Op, Bucket) ->
