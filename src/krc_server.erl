@@ -603,6 +603,8 @@ dopts() ->
   , {dw,              quorum}        %/
   ].
 
+%% Emits the pool stats event and returns S unchanged.
+%% Never update the state here: callers wrap their new state in this call.
 telemetry_pool_event(#s{ free=Free, busy=Busy, queue=Queue
                         , connecting=Connecting, expire_once_count=ExpOnceCount
                         } = S) ->
