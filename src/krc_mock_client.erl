@@ -50,6 +50,7 @@
         , disconnect/0
         , fail_setups/1
         , lag/1
+        , requests/0
         , setup_lag/1
         , start/0
         , stop/0
@@ -88,6 +89,9 @@ fail_setups(N) -> gen_server:call(?MODULE, {fail_setups, N}).
 connect()      -> gen_server:call(?MODULE, connect).
 disconnect()   -> gen_server:call(?MODULE, disconnect).
 
+%% Number of requests handled, to check how often a request is sent.
+requests()     -> gen_server:call(?MODULE, requests).
+
 %%%_ * riak_client callbacks -------------------------------------------
 delete(P, B, K, Os, T)      -> call(P, {delete,    [B, K, Os, T]  }).
 get(P, B, K, Os, T)         -> call(P, {get,       [B, K, Os, T]  }).
@@ -114,6 +118,7 @@ call(Pid, {_F, A} = Req) ->
         , lag=0                                :: timeout()
         , setup_lag=0                          :: timeout()
         , fail_setups=0                        :: non_neg_integer()
+        , requests=0                           :: non_neg_integer()
         }).
 
 init([])                                       -> {ok, #s{}}.
@@ -128,8 +133,9 @@ handle_call({fail_setups, N}, _, #s{}    = S)  -> {reply, ok, S#s{fail_setups=N}
 handle_call(setup, _, #s{fail_setups=0}  = S)  -> {reply, {ok, S#s.setup_lag}, S};
 handle_call(setup, _, #s{fail_setups=N}  = S)  -> {reply, {error, S#s.setup_lag},
                                                    S#s{fail_setups=N-1}};
-handle_call({F, A},     _, #s{}          = S0) -> {S, Ret} = do_call(F, A, S0),
-                                                  {reply, Ret, S};
+handle_call(requests,   _, #s{requests=N}= S)  -> {reply, N, S};
+handle_call({F, A},     _, #s{requests=N}= S0) -> {S, Ret} = do_call(F, A, S0),
+                                                  {reply, Ret, S#s{requests=N+1}};
 handle_call(stop,       _, S)                  -> {stop, normal, ok, S}.
 
 handle_cast(_Msg, S)                           -> {stop, bad_cast, S}.
