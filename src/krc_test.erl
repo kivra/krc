@@ -31,6 +31,7 @@
         , sync/1
         , with_mock/1
         , with_mock/2
+        , with_mock/3
         , with_pb/2
         , with_pb/3
         ]).
@@ -63,9 +64,13 @@ sync([Pid|Pids]) -> receive {Pid, sync} -> sync(Pids) end.
 with_mock(Thunk) ->
   with_mock([], Thunk).
 with_mock(Opts, Thunk) ->
+  with_mock(fun() -> ok end, Opts, Thunk).
+%% MockSetup runs before krc_server starts, to inject faults into its setup.
+with_mock(MockSetup, Opts, Thunk) ->
   try
     {ok, _} = krc_mock_client:start(),
     s2_procs:spinlock(?thunk(lists:member(krc_mock_client, registered()))),
+    MockSetup(),
     {ok, _} = krc_server:start(krc_server, [{client, krc_mock_client}|Opts]),
     s2_procs:spinlock(?thunk(lists:member(krc_server, registered()))),
     Thunk()

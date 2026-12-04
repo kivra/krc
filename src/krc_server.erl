@@ -30,8 +30,9 @@
 %%%
 %%%
 %%% The application makes a request to the krc_server, which the krc_server
-%%% forwards to one of its connection processes.
-%%% Requests are buffered in the connection processes' message queues.
+%%% forwards to one of its free connection processes. A connection is free
+%%% once it has finished connecting to Riak and is not handling a request.
+%%% While no connection is free, requests wait in the krc_server's queue.
 %%% Each connection talks to a riak_pb_socket process, which talks to the Riak
 %%% server over TCP/IP.
 %%%
@@ -43,8 +44,11 @@
 %%%     maintain knowledge of the state of the Riak cluster locally, and may be
 %%%     changed in a future release).
 %%%   - The connection and riak_pb_socket processes are linked, so if either
-%%%     dies, the other will be killed as well and all requests in the
-%%%     connection's message queue will time out.
+%%%     dies, the other will be killed as well and the request the connection
+%%%     is handling fails (after a disconnect, it is retried on another
+%%%     connection).
+%%%   - If a connection dies while connecting, it holds no request, and the
+%%%     krc_server replaces it after a short delay.
 %%%
 %%% Copyright 2013-2014 Kivra AB
 %%% Copyright 2011-2013 Klarna AB
@@ -120,6 +124,7 @@
 -define(MAX_DISCONNECTS,         3).
 -define(FAILURES,                100). %max number of worker failures to tolerate
 -define(MAX_CONN_TTL_ADJUST_SEC, 30).
+-define(RECONNECT_DELAY,         500). %ms before replacing a failed setup
 %%%_* Code =============================================================
 %%%_ * Types -----------------------------------------------------------
 -type timestamp() :: integer().
@@ -132,6 +137,7 @@
         , ip         :: inet:ip_address()  %\ Riak
         , port       :: inet:port_number() %/ server
         , pids       :: #{pid() := conn_attr()} %Connections
+        , connecting :: #{pid() := true}        %Connections still setting up
         , failures=0 :: non_neg_integer()  %Connection crash counter
         , free       :: [pid()]
         , busy=[]    :: [{pid(), term()}]
@@ -195,7 +201,8 @@ init(Args) ->
   ConnTTL  = s2_env:get_arg(Args, ?APP, conn_ttl, 0),
   Pids     = [connection_start(Client, IP, Port, self()) ||
                _ <- lists:seq(1, PoolSize)],
-  {ok, #s{client=Client, ip=IP, port=Port, pids=init_pids(Pids), free=Pids, conn_ttl=ConnTTL}}.
+  {ok, #s{ client=Client, ip=IP, port=Port, pids=#{}, free=[]
+         , connecting=maps:from_keys(Pids, true), conn_ttl=ConnTTL}}.
 
 terminate(_, #s{}) -> ok.
 
@@ -209,18 +216,45 @@ handle_call(expire_connections_once, _From, #s{pids=Pids} = S) ->
   {reply, ok, S#s{pids=set_expire_once_flag(Pids),expire_once_count=length(list_pids(Pids))}};
 handle_call(Req, From, #s{free=[]} = S) ->
   Queue = queue:in(Req#req{from=From}, S#s.queue),
-  telemetry_pool_event(S#s.free, S#s.busy, Queue, S#s.expire_once_count),
-  {noreply, S#s{queue=Queue}};
+  {noreply, telemetry_pool_event(S#s{queue=Queue})};
 handle_call(Req0, From, #s{free=[Pid|Pids]} = S) ->
   ?hence(queue:is_empty(S#s.queue)),
   Req = Req0#req{from=From},
   Pid ! {handle, Req},
   Busy = [{Pid,Req}|S#s.busy],
-  telemetry_pool_event(Pids, Busy, S#s.queue, S#s.expire_once_count),
-  {noreply, S#s{free=Pids, busy=Busy}}.
+  {noreply, telemetry_pool_event(S#s{free=Pids, busy=Busy})}.
 
 handle_cast(_Msg, S) -> {stop, bad_cast, S}.
 
+%% A connection that dies before it is set up holds no request, so nobody
+%% is waiting for it: replace it after a short delay.
+handle_info({'EXIT', Pid, Rsn}, #s{connecting=Conn, failures=N} = S)
+  when is_map_key(Pid, Conn) ->
+  telemetry_event(
+    [process, error],
+    #{pid => Pid, reason => Rsn, failure_count => N}
+   ),
+  case N > ?FAILURES of
+    true ->
+      ?critical("Krc EXIT ~p: ~p: too many failures", [Pid, Rsn]),
+      {stop, failures, S};
+    false ->
+      ?warning("Riak connection setup failed: ~p, reconnecting", [Rsn]),
+      _ = erlang:send_after(?RECONNECT_DELAY, self(), reconnect),
+      {noreply, telemetry_pool_event(
+                  S#s{connecting=maps:remove(Pid, Conn), failures=N+1})}
+  end;
+handle_info(reconnect, S) ->
+  {noreply, telemetry_pool_event(S#s{connecting=add_connection(S)})};
+handle_info({connected, Pid}, #s{connecting=Conn, pids=Pids} = S) ->
+  ?hence(is_map_key(Pid, Conn)),
+  {Free, Busy, Queue} = next_task(S#s.free ++ [Pid], S#s.busy, S#s.queue),
+  {noreply, telemetry_pool_event(
+              S#s{ connecting = maps:remove(Pid, Conn)
+                 , pids       = maps:put(Pid, conn_attrs(), Pids)
+                 , free       = Free
+                 , busy       = Busy
+                 , queue      = Queue})};
 handle_info({'EXIT', Pid, disconnected}, #s{pids=Pids} = S) ->
   ?hence(lists:member(Pid, list_pids(Pids))),
   case lists:keytake(Pid, 1, S#s.busy) of
@@ -229,11 +263,16 @@ handle_info({'EXIT', Pid, disconnected}, #s{pids=Pids} = S) ->
       ?critical("Krc EXIT disconnected: ~p", [Pid]),
       gen_server:reply(Req#req.from, {error, disconnected}),
       {stop, disconnected, S#s{busy=Busy, pids=remove_pid(Pids, Pid)}};
-    {value, {Pid, #req{disconnects=N}=Req}, Busy} ->
-      NewPid = connection_start(S#s.client, S#s.ip, S#s.port, self()),
-      NewPid ! {handle, Req},
-      {noreply, S#s{ pids = replace_pid(Pids, Pid, NewPid)
-                   , busy = [{NewPid,Req#req{disconnects=N+1}}|Busy]}};
+    {value, {Pid, #req{disconnects=N}=Req}, Busy0} ->
+      %% Retry first, on the next connection that is ready.
+      Queue0 = queue:in_r(Req#req{disconnects=N+1}, S#s.queue),
+      {Free, Busy, Queue} = next_task(S#s.free, Busy0, Queue0),
+      {noreply, telemetry_pool_event(
+                  S#s{ pids       = remove_pid(Pids, Pid)
+                     , connecting = add_connection(S)
+                     , free       = Free
+                     , busy       = Busy
+                     , queue      = Queue})};
     false ->
       %% TODO: Since we don't have a limit on how many times
       %% a worker (without work) can reconnect we rely on
@@ -242,10 +281,11 @@ handle_info({'EXIT', Pid, disconnected}, #s{pids=Pids} = S) ->
       %% This should possibly be replaced with a counter that
       %% can tell us how many disconnects we have had the last X
       %% minutes.
-      NewPid = connection_start(S#s.client, S#s.ip, S#s.port, self()),
-      ?info("Reconnecting disconnected worker: ~p", [NewPid]),
-      {noreply, S#s{ pids = replace_pid(Pids, Pid, NewPid)
-                   , free = [NewPid|S#s.free] -- [Pid]}}
+      ?info("Reconnecting disconnected worker: ~p", [Pid]),
+      {noreply, telemetry_pool_event(
+                  S#s{ pids       = remove_pid(Pids, Pid)
+                     , connecting = add_connection(S)
+                     , free       = S#s.free -- [Pid]})}
   end;
 handle_info({'EXIT', Pid, Rsn}, #s{failures=N} = S) when N > ?FAILURES ->
   %% We assume that the system is restarted occasionally anyway (for upgrades
@@ -257,27 +297,20 @@ handle_info({'EXIT', Pid, Rsn}, #s{failures=N} = S) when N > ?FAILURES ->
    ),
   {stop, failures, S};
 handle_info({'EXIT', Pid, {shutdown, expired}},
-            #s{client=Client, ip=IP, port=Port, pids=Pids, expire_once_count=ExpCount} = S) ->
+            #s{pids=Pids, expire_once_count=ExpCount} = S) ->
   ?hence(lists:member(Pid, list_pids(Pids))),
   ?debug("Krc EXIT ~p: expired connection", [Pid]),
   telemetry_event([connection, expired], #{pid => Pid}),
 
   %% Renew the connection
-  NewPid = connection_start(Client, IP, Port, self()),
-  ?debug("Krc created new connection ~p", [Pid]),
-  {Free, Busy, Queue} = next_task([NewPid|S#s.free] -- [Pid],
-                                  S#s.busy,
-                                  S#s.queue),
   NewExpCount = update_expire_once_count(S#s.conn_ttl, ExpCount),
-  telemetry_pool_event(Free, Busy, Queue, NewExpCount),
-  {noreply, S#s{ pids     = replace_pid(Pids, Pid, NewPid)
-               , free     = Free
-               , busy     = Busy
-               , queue    = Queue
-               , expire_once_count = NewExpCount
-               }};
-handle_info({'EXIT', Pid, Rsn},
-            #s{client=Client, ip=IP, port=Port, failures=N, pids=Pids} = S) ->
+  {noreply, telemetry_pool_event(
+              S#s{ pids       = remove_pid(Pids, Pid)
+                 , connecting = add_connection(S)
+                 , free       = S#s.free -- [Pid]
+                 , expire_once_count = NewExpCount
+                 })};
+handle_info({'EXIT', Pid, Rsn}, #s{failures=N, pids=Pids} = S) ->
   ?hence(lists:member(Pid, list_pids(Pids))),
   ?error("Krc EXIT ~p: ~p", [Pid, Rsn]),
   telemetry_event(
@@ -292,20 +325,16 @@ handle_info({'EXIT', Pid, Rsn},
       false ->
         S#s.busy
     end,
-  NewPid = connection_start(Client, IP, Port, self()),
-  {Free, Busy, Queue} = next_task([NewPid|S#s.free] -- [Pid],
-                                  Busy1,
-                                  S#s.queue),
   %% Count flagged processes as the closed connection could be expired or not.
   ExpCount = to_expire_count(Pids, S#s.expire_once_count),
-  telemetry_pool_event(Free, Busy, Queue, ExpCount),
-  {noreply, S#s{ pids     = replace_pid(Pids, Pid, NewPid)
-               , free     = Free
-               , busy     = Busy
-               , queue    = Queue
-               , failures = N+1
-               , expire_once_count = ExpCount
-               }};
+  {noreply, telemetry_pool_event(
+              S#s{ pids       = remove_pid(Pids, Pid)
+                 , connecting = add_connection(S)
+                 , free       = S#s.free -- [Pid]
+                 , busy       = Busy1
+                 , failures   = N+1
+                 , expire_once_count = ExpCount
+                 })};
 
 handle_info({free, Pid}, #s{pids=Pids, conn_ttl=ConnTTL} = S) ->
   ?hence(lists:member(Pid, list_pids(Pids))),
@@ -318,16 +347,17 @@ handle_info({free, Pid}, #s{pids=Pids, conn_ttl=ConnTTL} = S) ->
       {noreply, S#s{busy = Busy0}};
     false ->
       {Free, Busy, Queue} = next_task(S#s.free ++ [Pid], Busy0, S#s.queue),
-      telemetry_pool_event(Free, Busy, Queue, S#s.expire_once_count),
-      {noreply, S#s{ free  = Free
-                   , busy  = Busy
-                   , queue = Queue}}
+      {noreply, telemetry_pool_event(S#s{ free  = Free
+                                        , busy  = Busy
+                                        , queue = Queue})}
   end;
 handle_info(Msg, S) ->
   ?warning("~p", [Msg]),
   {noreply, S}.
 
 %%%_ * Internals -------------------------------------------------------
+next_task([], Busy, Queue) ->
+  {[], Busy, Queue};
 next_task([Pid|Free]=Free0, Busy, Queue0) ->
   case queue:out(Queue0) of
     {{value, Req}, Queue} ->
@@ -336,6 +366,9 @@ next_task([Pid|Free]=Free0, Busy, Queue0) ->
     {empty, Queue0} ->
       {Free0, Busy, Queue0}
   end.
+
+add_connection(#s{client=Client, ip=IP, port=Port, connecting=Conn}) ->
+  maps:put(connection_start(Client, IP, Port, self()), true, Conn).
 
 %%%_  * pids data  ----------------------------------------------------
 init_pids(Pids) ->
@@ -355,10 +388,6 @@ conn_attrs(ExpireOnce) ->
 
 list_pids(PidsMap) ->
   maps:keys(PidsMap).
-
-replace_pid(PidsMap0, OldPid, NewPid) ->
-  PidsMap1 = maps:remove(OldPid, PidsMap0),
-  maps:put(NewPid, conn_attrs(), PidsMap1).
 
 remove_pid(PidsMap, Pid) ->
   maps:remove(Pid, PidsMap).
@@ -426,6 +455,7 @@ connection_start(Client, IP, Port, Daddy) ->
   proc_lib:spawn_link(?thunk(
     {ok, Pid} = Client:start_link(IP, Port, copts()),
     telemetry_event([connection, start], #{pid => Pid}),
+    Daddy ! {connected, self()},
     connection(Client, Pid, Daddy))).
 
 connection(Client, Pid, Daddy) ->
@@ -573,14 +603,20 @@ dopts() ->
   , {dw,              quorum}        %/
   ].
 
-telemetry_pool_event(Free, Busy, Queue, ExpOnceCount) ->
+%% Emits the pool stats event and returns S unchanged.
+%% Never update the state here: callers wrap their new state in this call.
+telemetry_pool_event(#s{ free=Free, busy=Busy, queue=Queue
+                        , connecting=Connecting, expire_once_count=ExpOnceCount
+                        } = S) ->
   telemetry_event(
     [pool, stats],
     #{ free => length(Free)
      , busy => length(Busy)
      , queue_size => queue:len(Queue)
+     , connecting => map_size(Connecting)
      , to_expire => ExpOnceCount}
-   ).
+   ),
+  S.
 
 telemetry_event(Event, Data) ->
   telemetry:execute(
@@ -650,11 +686,48 @@ disconnected_request_test() ->
 
 disconnected_test() ->
   krc_test:with_mock([{pool_size, 2}], ?thunk(
+    s2_procs:spinlock(?thunk(
+      map_size((sys:get_state(?MODULE))#s.connecting) =:= 0)),
     {links, [Pid1,Pid2]} = erlang:process_info(whereis(krc_server), links),
     exit(Pid1, disconnected),
     exit(Pid2, disconnected),
     krc_test:spawn_sync(?thunk({error, notfound} = get_req()))
     )).
+
+request_while_connecting_test() ->
+  krc_test:with_mock(?thunk(krc_mock_client:setup_lag(300)), [{pool_size, 1}], ?thunk(
+    Async = krc_test:spawn_async(?thunk({error, notfound} = get_req())),
+    timer:sleep(100),
+    %% Queued in krc_server, not in the mailbox of the connecting process.
+    #s{free=[], busy=[], queue=Queue} = sys:get_state(?MODULE),
+    1 = queue:len(Queue),
+    krc_test:sync(Async))).
+
+failed_setup_test() ->
+  krc_test:with_mock(
+    ?thunk(krc_mock_client:setup_lag(50), krc_mock_client:fail_setups(1)),
+    [{pool_size, 1}],
+    ?thunk(
+      T0 = erlang:monotonic_time(millisecond),
+      krc_test:spawn_sync(?thunk({error, notfound} = get_req())),
+      true = erlang:monotonic_time(millisecond) - T0 >= ?RECONNECT_DELAY,
+      #s{failures=1, connecting=Connecting, pids=Pids} = sys:get_state(?MODULE),
+      0 = map_size(Connecting),
+      1 = map_size(Pids))).
+
+disconnected_busy_test() ->
+  krc_test:with_mock([{pool_size, 1}], ?thunk(
+    krc_mock_client:lag(300),
+    Async = krc_test:spawn_async(?thunk({error, notfound} = get_req())),
+    timer:sleep(100),
+    {links, [Pid]} = erlang:process_info(whereis(krc_server), links),
+    exit(Pid, disconnected),
+    %% The mock is busy for 200 ms more, so the new connection is still
+    %% setting up and the request waits first in the queue.
+    timer:sleep(50),
+    #s{free=[], busy=[], queue=Queue} = sys:get_state(?MODULE),
+    [#req{disconnects=1}] = queue:to_list(Queue),
+    krc_test:sync(Async))).
 
 
 get_index_delete_test() ->

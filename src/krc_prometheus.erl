@@ -21,7 +21,7 @@
 -export([conflict_count/2]).
 -export([process_error_count/0]).
 -export([connection_count/1]).
--export([connection_pool_stats/4]).
+-export([connection_pool_stats/5]).
 -export([retry_count/2]).
 -export([request_count/2]).
 -export([request_duration/4]).
@@ -68,6 +68,11 @@ declare_metrics() ->
     {name, krc_pool_busy_connections},
     {labels, []},
     {help, "Client pool busy connections"}
+  ]),
+  prometheus_gauge:declare([
+    {name, krc_pool_connecting_connections},
+    {labels, []},
+    {help, "Client pool connections still setting up"}
   ]),
   prometheus_gauge:declare([
     {name, krc_pool_queue_size},
@@ -123,11 +128,13 @@ connection_count(State) ->
     prometheus_counter:inc(krc_connection_total, [State], 1).
 
 -spec connection_pool_stats(
-        non_neg_integer(), non_neg_integer(), non_neg_integer(), non_neg_integer()
+        non_neg_integer(), non_neg_integer(), non_neg_integer(),
+        non_neg_integer(), non_neg_integer()
        ) -> any().
-connection_pool_stats(Free, Busy, QueueSize, ToExpire) ->
+connection_pool_stats(Free, Busy, Connecting, QueueSize, ToExpire) ->
     prometheus_gauge:set(krc_pool_free_connections, [], Free),
     prometheus_gauge:set(krc_pool_busy_connections, [], Busy),
+    prometheus_gauge:set(krc_pool_connecting_connections, [], Connecting),
     prometheus_gauge:set(krc_pool_queue_size, [], QueueSize),
     prometheus_gauge:set(krc_pool_to_expire, [], ToExpire).
 

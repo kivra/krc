@@ -48,7 +48,9 @@
 %% API
 -export([ connect/0
         , disconnect/0
+        , fail_setups/1
         , lag/1
+        , setup_lag/1
         , start/0
         , stop/0
         ]).
@@ -64,16 +66,27 @@ start() -> gen_server:start({local, ?MODULE}, ?MODULE, [], []).
 
 start_link(_IP, _Port, _Options) ->
   case whereis(?MODULE) of
-    Pid when is_pid(Pid) -> {ok, Pid};
+    Pid when is_pid(Pid) -> setup(Pid);
     undefined            -> throw(missing_mock_client)
+  end.
+
+%% Like a real Riak connection, setup takes a while and may fail.
+setup(Pid) ->
+  {Result, Lag} = gen_server:call(Pid, setup),
+  timer:sleep(Lag),
+  case Result of
+    ok    -> {ok, Pid};
+    error -> exit({tcp, closed})
   end.
 
 stop() -> ok = gen_server:call(?MODULE, stop).
 
 %% Fault injection.
-lag(Ms)      -> gen_server:call(?MODULE, {lag, Ms}).
-connect()    -> gen_server:call(?MODULE, connect).
-disconnect() -> gen_server:call(?MODULE, disconnect).
+lag(Ms)        -> gen_server:call(?MODULE, {lag, Ms}).
+setup_lag(Ms)  -> gen_server:call(?MODULE, {setup_lag, Ms}).
+fail_setups(N) -> gen_server:call(?MODULE, {fail_setups, N}).
+connect()      -> gen_server:call(?MODULE, connect).
+disconnect()   -> gen_server:call(?MODULE, disconnect).
 
 %%%_ * riak_client callbacks -------------------------------------------
 delete(P, B, K, Os, T)      -> call(P, {delete,    [B, K, Os, T]  }).
@@ -99,6 +112,8 @@ call(Pid, {_F, A} = Req) ->
         , revdxs=#{}                           :: #{{_,_} => [{_,_}]}
         , con=true                             :: boolean()
         , lag=0                                :: timeout()
+        , setup_lag=0                          :: timeout()
+        , fail_setups=0                        :: non_neg_integer()
         }).
 
 init([])                                       -> {ok, #s{}}.
@@ -108,6 +123,11 @@ code_change(_, S, _)                           -> {ok, S}.
 handle_call(connect,    _, #s{con=false} = S)  -> {reply, ok, S#s{con=true}};
 handle_call(disconnect, _, #s{con=true}  = S)  -> {reply, ok, S#s{con=false}};
 handle_call({lag, Ms},  _, #s{}          = S)  -> {reply, ok, S#s{lag=Ms}};
+handle_call({setup_lag, Ms}, _, #s{}     = S)  -> {reply, ok, S#s{setup_lag=Ms}};
+handle_call({fail_setups, N}, _, #s{}    = S)  -> {reply, ok, S#s{fail_setups=N}};
+handle_call(setup, _, #s{fail_setups=0}  = S)  -> {reply, {ok, S#s.setup_lag}, S};
+handle_call(setup, _, #s{fail_setups=N}  = S)  -> {reply, {error, S#s.setup_lag},
+                                                   S#s{fail_setups=N-1}};
 handle_call({F, A},     _, #s{}          = S0) -> {S, Ret} = do_call(F, A, S0),
                                                   {reply, Ret, S};
 handle_call(stop,       _, S)                  -> {stop, normal, ok, S}.
