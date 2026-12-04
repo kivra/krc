@@ -62,11 +62,15 @@ delete(Pid, Bucket, Key, Options, Timeout) ->
 get(Pid, Bucket, Key, Options, Timeout) ->
   obj_exec(Pid, get, Bucket, Key, Options, Timeout).
 
+%% riakc_pb_socket:ping/2 can return {error, timeout} or {error, disconnected},
+%% although its spec says only pong. Return them unchanged, as the other
+%% calls do, so that the connection handles them the same way.
 ping(Pid, Timeout) ->
   try
     pong = riakc_pb_socket:ping(Pid, Timeout),
     ok
   catch
+    error:{badmatch, {error, _} = Err} -> Err;
     _:Reason -> {error, Reason}
   end.
 
