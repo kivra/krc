@@ -45,8 +45,9 @@
 %%%     changed in a future release).
 %%%   - The connection and riak_pb_socket processes are linked, so if either
 %%%     dies, the other will be killed as well and the request the connection
-%%%     is handling fails (after a disconnect, it is retried on another
-%%%     connection).
+%%%     is handling fails. krc_server does not retry it: after a disconnect
+%%%     the caller gets {error, disconnected} and decides whether to retry.
+%%%     After a riakc timeout, the connection is replaced too.
 %%%   - If a connection dies while connecting, it holds no request, and the
 %%%     krc_server replaces it after a short delay.
 %%%
@@ -121,7 +122,6 @@
 %% Make sure we time out internally before our clients time out.
 -define(TIMEOUT,                 120000). %gen_server:call/3
 -define(QUEUE_TIMEOUT,           60000).
--define(MAX_DISCONNECTS,         3).
 -define(FAILURES,                100). %max number of worker failures to tolerate
 -define(MAX_CONN_TTL_ADJUST_SEC, 30).
 -define(RECONNECT_DELAY,         500). %ms before replacing a failed setup
@@ -156,7 +156,6 @@
         { from
         , ts          = throw('stamp')
         , req         = throw('req')
-        , disconnects = 0
         }).
 
 %%%_ * API -------------------------------------------------------------
@@ -255,38 +254,37 @@ handle_info({connected, Pid}, #s{connecting=Conn, pids=Pids} = S) ->
                  , free       = Free
                  , busy       = Busy
                  , queue      = Queue})};
-handle_info({'EXIT', Pid, disconnected}, #s{pids=Pids} = S) ->
+%% The connection lost Riak (disconnect or riakc timeout): it exits itself
+%% after replying, or is killed by the link when riakc stops. It is replaced,
+%% and the request is not retried: the caller gets the error and decides
+%% whether to retry. A retry here could re-send a write that reached Riak,
+%% with a stale vector clock.
+
+%% TODO: Since we don't have a limit on how many times a worker can
+%% reconnect we rely on that Riak is sensible here and don't disconnect us
+%% right away. This should possibly be replaced with a counter that can tell
+%% us how many disconnects we have had the last X minutes.
+handle_info({'EXIT', Pid, Rsn}, #s{pids=Pids} = S)
+  when Rsn =:= disconnected;
+       Rsn =:= {shutdown, disconnected};
+       Rsn =:= {shutdown, timeout} ->
   ?hence(lists:member(Pid, list_pids(Pids))),
-  case lists:keytake(Pid, 1, S#s.busy) of
-    {value, {Pid, #req{disconnects=N}=Req}, Busy}
-      when N+1 > ?MAX_DISCONNECTS ->
-      ?critical("Krc EXIT disconnected: ~p", [Pid]),
-      gen_server:reply(Req#req.from, {error, disconnected}),
-      {stop, disconnected, S#s{busy=Busy, pids=remove_pid(Pids, Pid)}};
-    {value, {Pid, #req{disconnects=N}=Req}, Busy0} ->
-      %% Retry first, on the next connection that is ready.
-      Queue0 = queue:in_r(Req#req{disconnects=N+1}, S#s.queue),
-      {Free, Busy, Queue} = next_task(S#s.free, Busy0, Queue0),
-      {noreply, telemetry_pool_event(
-                  S#s{ pids       = remove_pid(Pids, Pid)
-                     , connecting = add_connection(S)
-                     , free       = Free
-                     , busy       = Busy
-                     , queue      = Queue})};
-    false ->
-      %% TODO: Since we don't have a limit on how many times
-      %% a worker (without work) can reconnect we rely on
-      %% that Riak is sensible here and don't disconnect
-      %% us right away.
-      %% This should possibly be replaced with a counter that
-      %% can tell us how many disconnects we have had the last X
-      %% minutes.
-      ?info("Reconnecting disconnected worker: ~p", [Pid]),
-      {noreply, telemetry_pool_event(
-                  S#s{ pids       = remove_pid(Pids, Pid)
-                     , connecting = add_connection(S)
-                     , free       = S#s.free -- [Pid]})}
-  end;
+  ?info("Reconnecting worker ~p after ~p", [Pid, Rsn]),
+  Busy =
+    case lists:keytake(Pid, 1, S#s.busy) of
+      {value, {Pid, #req{from=From}}, Busy0} ->
+        %% In case the connection died before it could reply.
+        Reason = case Rsn of {shutdown, R} -> R; R -> R end,
+        gen_server:reply(From, {error, Reason}),
+        Busy0;
+      false ->
+        S#s.busy
+    end,
+  {noreply, telemetry_pool_event(
+              S#s{ pids       = remove_pid(Pids, Pid)
+                 , connecting = add_connection(S)
+                 , free       = S#s.free -- [Pid]
+                 , busy       = Busy})};
 handle_info({'EXIT', Pid, Rsn}, #s{failures=N} = S) when N > ?FAILURES ->
   %% We assume that the system is restarted occasionally anyway (for upgrades
   %% and such), so we don't bother resetting the counter.
@@ -356,8 +354,6 @@ handle_info(Msg, S) ->
   {noreply, S}.
 
 %%%_ * Internals -------------------------------------------------------
-next_task([], Busy, Queue) ->
-  {[], Busy, Queue};
 next_task([Pid|Free]=Free0, Busy, Queue0) ->
   case queue:out(Queue0) of
     {{value, Req}, Queue} ->
@@ -470,11 +466,15 @@ connection(Client, Pid, Daddy) ->
               ?error("disconnected", []),
               telemetry_event(Event, maps:merge(Metadata, #{result => error, error => disconnected})),
               gen_server:reply(From, Err),
-              exit(disconnected);
+              exit({shutdown, disconnected});
             {error, timeout} = Err ->
               ?error("timeout", []),
               telemetry_event(Event, maps:merge(Metadata, #{result => error, error => timeout})),
-              gen_server:reply(From, Err);
+              gen_server:reply(From, Err),
+              %% copts/0 sets auto_reconnect to false, so riakc stops after a
+              %% request timeout and the link then kills this connection.
+              %% Exit now, so it's not handed a request before that.
+              exit({shutdown, timeout});
             {error, notfound} = Err ->
               ?debug("notfound", []),
               telemetry_event(Event, maps:merge(Metadata, #{result => error, error => notfound})),
@@ -684,6 +684,24 @@ disconnected_request_test() ->
     krc_test:spawn_sync(?thunk({error, disconnected} = get_req())),
     timer:sleep(100))). %wait for 'EXIT' message
 
+%% A write that got {error, disconnected} is sent once, not retried, and the
+%% pool survives.
+disconnected_put_not_retried_test() ->
+  krc_test:with_mock([{pool_size, 2}], ?thunk(
+    s2_procs:spinlock(?thunk(
+      map_size((sys:get_state(?MODULE))#s.connecting) =:= 0)),
+    krc_mock_client:disconnect(),
+    Obj = krc_obj:new(mah_bucket, mah_key, 42),
+    %% The caller stays up: a retry is only sent for a live caller.
+    Caller = krc_test:spawn_async(?thunk(
+      {error, disconnected} = ?MODULE:put(?MODULE, Obj),
+      timer:sleep(200))),
+    timer:sleep(100), %wait for 'EXIT' message and the new connection
+    1 = krc_mock_client:requests(),
+    krc_test:sync(Caller),
+    #s{pids=Pids, free=Free, busy=[], connecting=Conn} = sys:get_state(?MODULE),
+    {2, 2, 0} = {map_size(Pids), length(Free), map_size(Conn)})).
+
 disconnected_test() ->
   krc_test:with_mock([{pool_size, 2}], ?thunk(
     s2_procs:spinlock(?thunk(
@@ -691,6 +709,12 @@ disconnected_test() ->
     {links, [Pid1,Pid2]} = erlang:process_info(whereis(krc_server), links),
     exit(Pid1, disconnected),
     exit(Pid2, disconnected),
+    s2_procs:spinlock(?thunk(
+      begin
+        #s{pids=Pids, connecting=Conn} = sys:get_state(?MODULE),
+        map_size(Conn) =:= 0 andalso map_size(Pids) =:= 2 andalso
+          not is_map_key(Pid1, Pids) andalso not is_map_key(Pid2, Pids)
+      end)),
     krc_test:spawn_sync(?thunk({error, notfound} = get_req()))
     )).
 
@@ -715,19 +739,32 @@ failed_setup_test() ->
       0 = map_size(Connecting),
       1 = map_size(Pids))).
 
+%% A connection killed while it handles a request: the caller gets
+%% {error, disconnected} from krc_server, and the request is not retried.
 disconnected_busy_test() ->
   krc_test:with_mock([{pool_size, 1}], ?thunk(
     krc_mock_client:lag(300),
-    Async = krc_test:spawn_async(?thunk({error, notfound} = get_req())),
+    Async = krc_test:spawn_async(?thunk({error, disconnected} = get_req())),
     timer:sleep(100),
     {links, [Pid]} = erlang:process_info(whereis(krc_server), links),
     exit(Pid, disconnected),
-    %% The mock is busy for 200 ms more, so the new connection is still
-    %% setting up and the request waits first in the queue.
-    timer:sleep(50),
-    #s{free=[], busy=[], queue=Queue} = sys:get_state(?MODULE),
-    [#req{disconnects=1}] = queue:to_list(Queue),
-    krc_test:sync(Async))).
+    krc_test:sync(Async),
+    #s{busy=[], queue=Queue} = sys:get_state(?MODULE),
+    true = queue:is_empty(Queue),
+    1 = krc_mock_client:requests())).
+
+%% riakc stops after a request timeout, so the connection does not take
+%% another request: it is replaced.
+timeout_replaces_connection_test() ->
+  krc_test:with_mock([{pool_size, 1}], ?thunk(
+    s2_procs:spinlock(?thunk(
+      map_size((sys:get_state(?MODULE))#s.connecting) =:= 0)),
+    #s{free=[Pid]} = sys:get_state(?MODULE),
+    krc_mock_client:lag(200),
+    _ = ?lift(?MODULE:ping(?MODULE, 50)), %the caller may time out first
+    timer:sleep(100),
+    false = is_process_alive(Pid),
+    krc_test:spawn_sync(?thunk({error, notfound} = get_req())))).
 
 
 get_index_delete_test() ->
