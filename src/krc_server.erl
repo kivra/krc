@@ -274,7 +274,8 @@ handle_info({'EXIT', Pid, Rsn}, #s{pids=Pids} = S)
     case lists:keytake(Pid, 1, S#s.busy) of
       {value, {Pid, #req{from=From}}, Busy0} ->
         %% In case the connection died before it could reply.
-        gen_server:reply(From, {error, disconnected}),
+        Reason = case Rsn of {shutdown, R} -> R; R -> R end,
+        gen_server:reply(From, {error, Reason}),
         Busy0;
       false ->
         S#s.busy
