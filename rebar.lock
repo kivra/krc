@@ -11,7 +11,7 @@
   1},
  {<<"riakc">>,
   {git,"https://github.com/kivra/riak-erlang-client.git",
-       {ref,"9773e1582bb7af16d1b4e45a946d40cc42bf38bd"}},
+       {ref,"f3cf9be6cc72628a134485e403e6f123172dd7cb"}},
   0},
  {<<"stdlib2">>,
   {git,"https://github.com/kivra/stdlib2.git",
