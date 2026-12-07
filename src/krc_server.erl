@@ -114,6 +114,10 @@
         , wopts/0
         ]).
 
+-ifdef(TEST).
+-export([log/2]). %logger handler for failed_setup_test/0
+-endif.
+
 %%%_* Includes =========================================================
 -include("krc.hrl").
 -include_lib("stdlib2/include/prelude.hrl").
@@ -449,10 +453,16 @@ to_expire_count(PidsMap, _PrevCount) ->
 %%%_  * Connections ----------------------------------------------------
 connection_start(Client, IP, Port, Daddy) ->
   proc_lib:spawn_link(?thunk(
-    {ok, Pid} = Client:start_link(IP, Port, copts()),
-    telemetry_event([connection, start], #{pid => Pid}),
-    Daddy ! {connected, self()},
-    connection(Client, Pid, Daddy))).
+    case Client:start_link(IP, Port, copts()) of
+      {ok, Pid} ->
+        telemetry_event([connection, start], #{pid => Pid}),
+        Daddy ! {connected, self()},
+        connection(Client, Pid, Daddy);
+      {error, Rsn} ->
+        %% A shutdown reason, so proc_lib writes no crash report: a failed
+        %% setup is expected, and krc_server logs it and reconnects.
+        exit({shutdown, Rsn})
+    end)).
 
 connection(Client, Pid, Daddy) ->
   Event = [request, stop],
@@ -728,16 +738,38 @@ request_while_connecting_test() ->
     krc_test:sync(Async))).
 
 failed_setup_test() ->
-  krc_test:with_mock(
-    ?thunk(krc_mock_client:setup_lag(50), krc_mock_client:fail_setups(1)),
-    [{pool_size, 1}],
-    ?thunk(
-      T0 = erlang:monotonic_time(millisecond),
-      krc_test:spawn_sync(?thunk({error, notfound} = get_req())),
-      true = erlang:monotonic_time(millisecond) - T0 >= ?RECONNECT_DELAY,
-      #s{failures=1, connecting=Connecting, pids=Pids} = sys:get_state(?MODULE),
-      0 = map_size(Connecting),
-      1 = map_size(Pids))).
+  %% sys.eunit.config sets the level to none, which would hide crash reports.
+  #{level := Level} = logger:get_primary_config(),
+  ok = logger:set_primary_config(level, error),
+  ok = logger:add_handler(?MODULE, ?MODULE, #{config => self()}),
+  try
+    krc_test:with_mock(
+      ?thunk(krc_mock_client:setup_lag(50), krc_mock_client:fail_setups(1)),
+      [{pool_size, 1}],
+      ?thunk(
+        T0 = erlang:monotonic_time(millisecond),
+        krc_test:spawn_sync(?thunk({error, notfound} = get_req())),
+        true = erlang:monotonic_time(millisecond) - T0 >= ?RECONNECT_DELAY,
+        #s{failures=1, connecting=Connecting, pids=Pids} = sys:get_state(?MODULE),
+        0 = map_size(Connecting),
+        1 = map_size(Pids),
+        %% Before with_mock stops krc_server, which logs a crash report.
+        [] = flush_crash_reports()))
+  after
+    ok = logger:remove_handler(?MODULE),
+    ok = logger:set_primary_config(level, Level)
+  end.
+
+%% logger handler callback, used by failed_setup_test/0
+log(#{msg := {report, #{label := {proc_lib, crash}}}} = Event, #{config := Pid}) ->
+  Pid ! {crash_report, Event};
+log(_Event, _Config) ->
+  ok.
+
+flush_crash_reports() ->
+  receive {crash_report, Event} -> [Event | flush_crash_reports()]
+  after 0 -> []
+  end.
 
 %% A connection killed while it handles a request: the caller gets
 %% {error, disconnected} from krc_server, and the request is not retried.
