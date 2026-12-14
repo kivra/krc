@@ -449,10 +449,16 @@ to_expire_count(PidsMap, _PrevCount) ->
 %%%_  * Connections ----------------------------------------------------
 connection_start(Client, IP, Port, Daddy) ->
   proc_lib:spawn_link(?thunk(
-    {ok, Pid} = Client:start_link(IP, Port, copts()),
-    telemetry_event([connection, start], #{pid => Pid}),
-    Daddy ! {connected, self()},
-    connection(Client, Pid, Daddy))).
+    case Client:start_link(IP, Port, copts()) of
+      {ok, Pid} ->
+        telemetry_event([connection, start], #{pid => Pid}),
+        Daddy ! {connected, self()},
+        connection(Client, Pid, Daddy);
+      {error, Rsn} ->
+        %% A shutdown reason, so proc_lib writes no crash report: a failed
+        %% setup is expected, and krc_server logs it and reconnects.
+        exit({shutdown, Rsn})
+    end)).
 
 connection(Client, Pid, Daddy) ->
   Event = [request, stop],
@@ -728,16 +734,18 @@ request_while_connecting_test() ->
     krc_test:sync(Async))).
 
 failed_setup_test() ->
-  krc_test:with_mock(
-    ?thunk(krc_mock_client:setup_lag(50), krc_mock_client:fail_setups(1)),
-    [{pool_size, 1}],
-    ?thunk(
-      T0 = erlang:monotonic_time(millisecond),
-      krc_test:spawn_sync(?thunk({error, notfound} = get_req())),
-      true = erlang:monotonic_time(millisecond) - T0 >= ?RECONNECT_DELAY,
-      #s{failures=1, connecting=Connecting, pids=Pids} = sys:get_state(?MODULE),
-      0 = map_size(Connecting),
-      1 = map_size(Pids))).
+  krc_test:with_crash_reports(?thunk(
+    krc_test:with_mock(
+      ?thunk(krc_mock_client:setup_lag(50), krc_mock_client:fail_setups(1)),
+      [{pool_size, 1}],
+      ?thunk(
+        T0 = erlang:monotonic_time(millisecond),
+        krc_test:spawn_sync(?thunk({error, notfound} = get_req())),
+        true = erlang:monotonic_time(millisecond) - T0 >= ?RECONNECT_DELAY,
+        #s{failures=1, connecting=Connecting, pids=Pids} = sys:get_state(?MODULE),
+        0 = map_size(Connecting),
+        1 = map_size(Pids),
+        [] = krc_test:crash_reports())))).
 
 %% A connection killed while it handles a request: the caller gets
 %% {error, disconnected} from krc_server, and the request is not retried.
