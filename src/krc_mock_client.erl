@@ -77,7 +77,7 @@ setup(Pid) ->
   timer:sleep(Lag),
   case Result of
     ok    -> {ok, Pid};
-    error -> exit({tcp, closed})
+    error -> {error, {tcp, closed}}
   end.
 
 stop() -> ok = gen_server:call(?MODULE, stop).

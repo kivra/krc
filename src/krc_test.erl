@@ -23,18 +23,23 @@
 -module(krc_test).
 
 %%%_* Exports ==========================================================
--export([ gen_inputs/1
+-export([ crash_reports/0
+        , gen_inputs/1
         , spawn_sync/1
         , spawn_sync/2
         , spawn_async/1
         , spawn_async/2
         , sync/1
+        , with_crash_reports/1
         , with_mock/1
         , with_mock/2
         , with_mock/3
         , with_pb/2
         , with_pb/3
         ]).
+
+%% logger handler callback
+-export([log/2]).
 
 %%%_* Includes =========================================================
 -include_lib("stdlib2/include/prelude.hrl").
@@ -81,6 +86,28 @@ with_mock(MockSetup, Opts, Thunk) ->
     s2_procs:spinlock(?thunk(not lists:member(krc_mock_client, registered())))
   end.
 
+%% Runs Thunk with crash reports logged, which sys.eunit.config turns off.
+%% Call crash_reports/0 from the same process to get the ones so far.
+with_crash_reports(Thunk) ->
+  #{level := Level} = logger:get_primary_config(),
+  ok = logger:set_primary_config(level, error),
+  ok = logger:add_handler(?MODULE, ?MODULE, #{config => self()}),
+  try
+    Thunk()
+  after
+    ok = logger:remove_handler(?MODULE),
+    ok = logger:set_primary_config(level, Level)
+  end.
+
+crash_reports() ->
+  receive {?MODULE, crash_report, Event} -> [Event | crash_reports()]
+  after 0 -> []
+  end.
+
+log(#{msg := {report, #{label := {proc_lib, crash}}}} = Event, #{config := Pid}) ->
+  Pid ! {?MODULE, crash_report, Event};
+log(_Event, _Config) ->
+  ok.
 
 with_pb(N, Fun) ->
   with_pb([], N, Fun).

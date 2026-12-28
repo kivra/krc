@@ -46,9 +46,13 @@
 
 %%%_* Code =============================================================
 start_link(IP, Port, Options) ->
-  {ok, Pid} = riakc_pb_socket:start_link(IP, Port, Options),
-  pong      = riakc_pb_socket:ping(Pid), %ensure server actually reachable
-  {ok, Pid}.
+  case riakc_pb_socket:start_link(IP, Port, Options) of
+    {ok, Pid} ->
+      pong = riakc_pb_socket:ping(Pid), %ensure server actually reachable
+      {ok, Pid};
+    {error, _} = Err ->
+      Err
+  end.
 
 stop(Pid) ->
   riakc_pb_socket:stop(Pid).
